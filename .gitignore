@@ -1,0 +1,18 @@
+# Entornos virtuales y cachés de Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Configuración local (puertos USB de cada equipo). Usa base_terrestre/.env.ejemplo
+.env
+.env.bak
+
+# Datos generados en cada vuelo/prueba (base de datos, respaldos, logs)
+base_terrestre/datos/
+
+# Binario de arduino-cli (35 MB): se descarga de https://arduino.github.io/arduino-cli/
+herramientas/arduino-cli
+
+# Editor
+.vscode/

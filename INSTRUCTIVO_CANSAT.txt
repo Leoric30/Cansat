@@ -1,0 +1,544 @@
+===============================================================================
+                 INSTRUCTIVO CANSAT - BASE TERRESTRE Y CARGA SECUNDARIA
+                 Actualizado: 24 de noviembre de 2026 (receptor ESP32 + LoRa)
+===============================================================================
+
+CONTENIDO
+  1. Cómo funciona el sistema
+  2. Estado actual (lo que ya funciona y lo que NO)
+  3. Archivos del proyecto
+  4. Arrancar la base terrestre (paso a paso)
+  5. Cómo saber que el dashboard está recibiendo datos
+  6. Cargar los programas a las placas
+  7. El vuelo: a qué altura recibe datos y cuándo deja de recibirlos
+  8. Servo de separación (100 m)
+  9. FALLAS PENDIENTES y cómo arreglarlas ANTES del despliegue
+ 10. Lista de verificación el día del lanzamiento
+ 11. Revisión de los logs (24-nov-2026)
+ 12. Qué falta mejorar en este instructivo y en el sistema
+
+
+-------------------------------------------------------------------------------
+1. CÓMO FUNCIONA EL SISTEMA
+-------------------------------------------------------------------------------
+
+  CANSAT (carga secundaria)                         BASE TERRESTRE
+  ┌──────────────────────────┐                      ┌──────────────────────┐
+  │ Heltec WiFi LoRa 32 V2   │   LoRa 915 MHz       │ Heltec LoRa 32 V3    │
+  │ (ESP32) + BMP180 + servo │ ───────────────────> │ ESP32-S3 + SX1262    │
+  │ Pantalla OLED            │   1 paquete / 0.5 s  └──────────┬───────────┘
+  └──────────────────────────┘                                 │ USB
+                                                               v
+                                                   Laptop: dashboard web
+                                                   http://localhost:8000
+                                                   (gráficas + base de datos)
+
+  - El CanSat mide presión y temperatura con el BMP180 y calcula la altura.
+  - Cada 0.5 s envía por radio:  seq, tiempo, altura, temperatura, presión, fase.
+  - El receptor ESP32 + LoRa recibe el paquete y le agrega la intensidad de
+    la señal (RSSI) y la relación señal/ruido (SNR). Su pantalla muestra lo
+    último recibido (mismo diseño que la del CanSat, dice "BASE").
+  - Cada 5 s el receptor manda un "latido" (# RX: radio OK, N paquetes) para
+    que el dashboard sepa que el receptor está vivo aunque no llegue nada.
+  - El dashboard lo guarda en la base de datos (datos/cansat.db), en un
+    respaldo de texto (datos/vuelo_XXXX_*.txt) y lo grafica en vivo.
+
+  Parámetros de radio (deben ser IGUALES en las dos placas):
+    915 MHz, SF7, ancho de banda 250 kHz, CR 4/5, CRC activado, 17 dBm.
+
+
+-------------------------------------------------------------------------------
+2. ESTADO ACTUAL (verificado el 24-nov-2026)
+-------------------------------------------------------------------------------
+
+  OK  Heltec: programa del CanSat cargado en modo REAL.
+  OK  Heltec: BMP180 leyendo bien (aprox. 25 °C, 974 hPa).
+  OK  Heltec: pantalla OLED funcionando.
+  OK  Heltec: lógica de vuelo probada con un vuelo SIMULADO completo:
+        ESPERA -> CAIDA (980 m) -> SEPARACION + servo (99.7 m)
+        -> ATERRIZADO (0 m) -> 10 s más -> radio apagada.
+  OK  Uno + RFM95: llegó a responder y a quedar escuchando en 915 MHz.
+  OK  Dashboard: reconoce el Uno, abre el puerto y guarda lo que llega.
+
+  FALLA  Heltec: la radio LoRa INTERNA no responde (ver sección 9, falla A).
+         => En este momento el CanSat NO transmite nada por el aire.
+         => Por eso el dashboard dice "SIN SEÑAL".
+  FALLA  Uno: el RFM95 falla a ratos al arrancar (ver sección 9, falla B).
+  PENDIENTE  Nunca se ha recibido un paquete real por radio de punta a punta.
+  PENDIENTE  Servo: el código está listo, pero no se ha probado con el servo
+             ni con el mecanismo reales.
+
+
+-------------------------------------------------------------------------------
+3. ARCHIVOS DEL PROYECTO   (todo dentro de ~/Documents/Cansat)
+-------------------------------------------------------------------------------
+
+  firmware/cansat_secundaria_tx/cansat_secundaria_tx.ino
+        Programa del CanSat (Heltec). Sensor, fases del vuelo, servo,
+        pantalla y envío por LoRa.
+
+  firmware/estacion_terrena_rx/estacion_terrena_rx.ino
+        Programa del receptor. Placa actual: Heltec WiFi LoRa 32 V3
+        (ESP32-S3 + radio SX1262, biblioteca RadioLib). También compila para
+        ESP32 clásico + SX1276 (Heltec V2/TTGO) y para el Uno + RFM95.
+        El SX1262 de la base y el SX1276 del CanSat SÍ se entienden: mismos
+        915 MHz, SF7, 250 kHz, CR 4/5, preámbulo 8, CRC y sincronía 0x12.
+
+  base_terrestre/
+        Dashboard (Python). Su configuración está en base_terrestre/.env
+        (puerto del receptor ESP32 y altura de separación = 100 m).
+
+  base_terrestre/datos/
+        cansat.db               base de datos con todos los vuelos
+        vuelo_XXXX_*.txt        respaldo crudo de cada vuelo (todo lo que llegó)
+        base_terrestre.log      registro de eventos y errores del dashboard
+
+  herramientas/arduino-cli  (+ arduino-cli.yaml)
+        Para compilar y cargar programas desde la terminal (sección 6).
+
+
+-------------------------------------------------------------------------------
+4. ARRANCAR LA BASE TERRESTRE (PASO A PASO)
+-------------------------------------------------------------------------------
+
+  PASO 1 - Conecta el receptor ESP32 + LoRa por USB (SOLO esa placa) y
+    verifica que aparece:
+
+      ls -l /dev/serial/by-id/
+
+    Receptor (Heltec V3, verificado 24-nov):
+                 usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0 -> ttyUSB0
+    ¡OJO! La Heltec del CanSat tiene EXACTAMENTE el mismo nombre. Si las dos
+    están conectadas a la laptop solo aparece una. Con el dashboard corriendo
+    deja conectado únicamente el receptor (el CanSat va con su batería).
+    Si el nombre es otro (TTGO, otro chip USB), cópialo a CANSAT_PUERTO en
+    base_terrestre/.env.
+
+  PASO 2 - Verifica que la radio del receptor arrancó (IMPORTANTE):
+
+      cd ~/Documents/Cansat/base_terrestre
+      source .venv/bin/activate
+      python -m serial.tools.miniterm /dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0 115200
+
+    Debe decir:   # Estacion terrena lista, esperando paquetes CS2...
+                  # RX: radio OK, 0 paquetes            (cada 5 s)
+    Si dice:      # ERROR: LoRa no responde ... Reintentando...
+                  => la radio del receptor no responde (sección 9, falla B).
+    Si el CanSat está encendido y transmitiendo, aquí verás líneas como:
+                  12,6000,987.45,22.10,900.12,CAIDA,RSSI=-87,SNR=9.25
+    La pantalla del receptor dice "RX OK" cuando llegan paquetes, "NO RX"
+    si no llega nada en 3 s y "FALLA" si su radio no responde.
+
+    Para salir: Ctrl + ]   (hay que salir: solo UN programa puede usar el puerto)
+
+  PASO 3 - Arranca el dashboard:
+
+      cd ~/Documents/Cansat/base_terrestre
+      source .venv/bin/activate
+      uvicorn app.main:app
+
+    Abre en el navegador:  http://localhost:8000
+    Para detenerlo:  Ctrl + C  en esa terminal.
+
+    Nota: cada vez que arrancas el dashboard se crea un VUELO NUEVO.
+    El día del lanzamiento arráncalo poco antes y NO lo reinicies durante
+    el vuelo.
+
+  Para ver el dashboard desde otra computadora de la misma red:
+      uvicorn app.main:app --host 0.0.0.0
+      y abre  http://IP-DE-LA-LAPTOP:8000
+
+
+-------------------------------------------------------------------------------
+5. CÓMO SABER QUE EL DASHBOARD ESTÁ RECIBIENDO DATOS
+-------------------------------------------------------------------------------
+
+  En el navegador (http://localhost:8000):
+    - La insignia cambia de "SIN SEÑAL" a "EN VIVO".
+    - Las gráficas de altura, temperatura y presión empiezan a moverse.
+    - El contador de paquetes sube y se ve el RSSI (señal en dBm) y el SNR.
+    - La gráfica "Enlace de radio" muestra RSSI y SNR contra el tiempo
+      (sirve para la prueba de alcance).
+    - "Receptor" (barra superior) muestra el último mensaje del receptor.
+      Si se pone en ROJO: el receptor dio un ERROR o no manda nada hace 12 s.
+
+  En una SEGUNDA terminal (con el dashboard corriendo):
+
+      curl -s localhost:8000/api/estado
+
+    Fíjate en:
+      "estado_fuente":"conectado"   -> el dashboard tiene abierto el receptor
+      "receptor_mensaje":"RX: radio OK, ..." -> el receptor está vivo
+      "paquetes_validos": N         -> debe IR SUBIENDO (2 por segundo)
+      "sin_senal": false            -> está llegando señal
+      "segundos_desde_ultimo": 0.3  -> hace cuánto llegó el último paquete
+      "ultimo_paquete": {...}       -> los últimos valores recibidos
+
+    Para verlo actualizarse solo cada segundo:
+      watch -n 1 'curl -s localhost:8000/api/estado'
+
+  Ver lo que va llegando en crudo (también las líneas descartadas):
+      tail -f ~/Documents/Cansat/base_terrestre/datos/vuelo_*.txt
+
+  Ver errores del dashboard:
+      tail -f ~/Documents/Cansat/base_terrestre/datos/base_terrestre.log
+
+  Descargar un vuelo en CSV (Excel):
+      http://localhost:8000/api/vuelos            (lista de vuelos y su número)
+      http://localhost:8000/api/vuelos/5/csv      (cambia 5 por el número)
+
+  Si dice "estado_fuente":"conectado" pero "paquetes_validos":0
+  => el receptor está bien, pero NO llega nada por radio. Revisa:
+     a) que la pantalla del CanSat diga "OK" y "LoRa: OK 915MHz";
+     b) que el LED blanco de la Heltec parpadee (parpadea en cada envío);
+     c) que ambas antenas estén puestas;
+     d) que el receptor diga "Estacion terrena lista" (paso 2) y su pantalla
+        "LoRa: OK 915MHz".
+
+
+-------------------------------------------------------------------------------
+6. CARGAR LOS PROGRAMAS A LAS PLACAS
+-------------------------------------------------------------------------------
+
+  ANTES: detén el dashboard (Ctrl + C). No se puede cargar a una placa
+  mientras otro programa tiene abierto su puerto.
+
+  OPCIÓN A - Desde la terminal (ya está todo instalado):
+
+      cd ~/Documents/Cansat
+      CLI="herramientas/arduino-cli --config-file herramientas/arduino-cli.yaml"
+
+      # CanSat (Heltec):
+      $CLI compile -u --fqbn esp32:esp32:esp32:UploadSpeed=460800 \
+        -p /dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0 \
+        firmware/cansat_secundaria_tx
+
+      # Receptor (Heltec V3 = ESP32-S3: OJO, fqbn "esp32s3", no "esp32").
+      # Conecta SOLO el receptor (mismo nombre de puerto que la Heltec del CanSat):
+      $CLI compile -u --fqbn esp32:esp32:esp32s3:UploadSpeed=460800 \
+        -p /dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0 \
+        firmware/estacion_terrena_rx
+
+      # Ver lo que imprime la Heltec (Ctrl + ] para salir):
+      base_terrestre/.venv/bin/python -m serial.tools.miniterm \
+        /dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0 115200
+
+  OPCIÓN B - Desde el Arduino IDE (~/Downloads/arduino-ide_2.3.10_Linux_64bit.AppImage):
+      Heltec:  Archivo > Abrir > cansat_secundaria_tx.ino
+               Herramientas > Placa > esp32 > "ESP32 Dev Module"
+               Herramientas > Puerto > el de la Heltec (Silicon Labs)
+               Botón Subir (->)
+      Receptor: Archivo > Abrir > estacion_terrena_rx.ino
+               Herramientas > Placa > esp32 > "ESP32S3 Dev Module"
+               (necesita la biblioteca "RadioLib", ya instalada)
+               Herramientas > Puerto > el del receptor (Silicon Labs)
+               Botón Subir (->)
+      Monitor Serie: 115200 baudios. CIÉRRALO antes de arrancar el dashboard.
+
+  >>> RECEPTOR: el programa NUEVO ya está CARGADO en la Heltec V3 (24-nov).
+      Arranca bien: "LoRa OK en: Heltec V3 (SX1262)", pantalla OK, latido
+      cada 5 s, y el dashboard lo lee. Falta recibir un paquete del CanSat.
+      El del CanSat también cambió un poco (pantalla); vuelve a cargarlo.
+
+  MODO SIMULACIÓN (probar en la mesa sin lanzar):
+      En cansat_secundaria_tx.ino cambia   #define SIMULAR 0   por   1
+      y súbelo. Inventa un vuelo completo de ~2 min (sube a 1000 m, cae,
+      separa a 100 m y aterriza). La pantalla dice "SIMULADO".
+      ¡¡ VUELVE A PONER 0 Y SÚBELO ANTES DEL LANZAMIENTO !!
+      (La pantalla debe decir "REAL".)
+
+
+-------------------------------------------------------------------------------
+7. EL VUELO: A QUÉ ALTURA RECIBE DATOS Y CUÁNDO DEJA DE RECIBIRLOS
+-------------------------------------------------------------------------------
+
+  La altura es RELATIVA al lugar donde se ENCIENDE el CanSat: al arrancar
+  promedia 20 lecturas de presión y ese punto se toma como 0 m.
+  => ENCIÉNDELO EN EL SUELO, EN EL SITIO DE LANZAMIENTO.
+
+  La base terrestre recibe datos DESDE QUE SE ENCIENDE EL CANSAT y durante
+  TODO el vuelo, a cualquier altura, siempre que haya alcance de radio.
+  Siempre a 2 paquetes por segundo:
+
+  FASE         CUÁNDO                                    QUÉ PASA
+  ----------   ---------------------------------------   ------------------------
+  ESPERA       Encendido en el suelo y durante la         Transmite. Servo BLOQUEADO
+               subida.                                   (sujeta la carga).
+  CAIDA        Ya subió más de 30 m y bajó 10 m desde     Transmite.
+               su altura máxima.
+  SEPARACION   Cruza los 100 m bajando.                   El SERVO se activa y separa
+                                                         la carga primaria de la
+                                                         secundaria. Cada paquete
+                                                         desde aquí dice SEPARACION:
+                                                         la base sabe que ya ocurrió.
+                                                         El dashboard la marca en la
+                                                         gráfica.
+  ATERRIZADO   La altura deja de cambiar (menos de        Transmite 10 s más diciendo
+               1.5 m en 3 s) tras al menos 5 s de         ATERRIZADO.
+               descenso.
+  FIN          10 s después de detectar el aterrizaje.    Manda un último paquete y
+                                                         APAGA la radio. Ya no
+                                                         transmite nada.
+
+  Tiempos reales:
+   - El aterrizaje se detecta unos 3 a 5 s después de tocar el suelo (necesita
+     ver 3 s de altura quieta). Luego transmite 10 s más.
+     => Desde que toca el suelo se reciben unos 13 a 15 s de datos.
+   - La separación ocurre a 100 m con unos ±5-10 m de margen (el sensor tiene
+     un filtro contra ruido y la caída rápida lo retrasa un poco). En la
+     simulación ocurrió a 99.7 m.
+   - Si el CanSat se suelta por debajo de 110 m, la separación ocurre en
+     cuanto se detecta la caída.
+   - RESPALDO: si por algún motivo nunca cruzó los 100 m, el servo se activa
+     igual al detectar el aterrizaje.
+
+  CÓMO SABER QUE YA NO SE RECIBEN DATOS (y que es porque terminó, no por falla):
+   1) En el CanSat:  la pantalla dice "FIN" y "Fase: RADIO APAGADA", y el LED
+      blanco deja de parpadear. Por USB imprime:
+        ### Fin de la mision: radio apagada. Pulsa EN/RST para reiniciar. ###
+   2) En el dashboard: el ÚLTIMO paquete recibido dice ATERRIZADO. Tres
+      segundos después la insignia pasa a "SIN SEÑAL".
+   3) En /api/estado: "paquetes_validos" deja de subir, "sin_senal": true,
+      "segundos_desde_ultimo" crece sin parar y "ultimo_paquete" -> "estado":
+      "ATERRIZADO".
+   => Si la señal se corta y el último paquete NO dice ATERRIZADO, fue una
+      pérdida de señal (alcance, antena, batería), NO el final normal.
+
+  Para que vuelva a transmitir (por ejemplo, para buscarlo): pulsa RST en la
+  Heltec. OJO: al reiniciarse toma la presión de ESE lugar como 0 m.
+
+
+-------------------------------------------------------------------------------
+8. SERVO DE SEPARACIÓN (100 m)
+-------------------------------------------------------------------------------
+
+  Conexión (SG90 o similar):
+      Señal (naranja/amarillo) -> GPIO33 de la Heltec
+      V+ (rojo)                -> 5 V  (NUNCA al pin 3V3)
+      GND (café/negro)         -> GND  (GND común con la Heltec)
+
+  ¡IMPORTANTE - alimentación!
+   - El pin 5V de la Heltec solo tiene 5 V cuando la placa se alimenta por
+     USB o por ese mismo pin. Si en vuelo usas una LiPo de 3.7 V en el
+     conector JST, el pin 5V NO da 5 V y el servo no funcionará.
+     => Usa un regulador/elevador de 5 V (o un powerbank pequeño) para el
+        servo, con GND común.
+   - El servo consume picos de corriente que pueden reiniciar el ESP32. Pon
+     un capacitor de 470-1000 µF entre 5 V y GND cerca del servo.
+
+  Calibración (en cansat_secundaria_tx.ino):
+      SERVO_BLOQUEADO_US = 1000   posición que SUJETA la carga
+      SERVO_LIBERADO_US  = 2000   posición que la SUELTA
+   Prueba con el mecanismo real (modo SIMULAR=1) y ajusta esos números
+   (rango típico 500-2500) hasta que sujete firme y libere sin atorarse.
+
+  PRUEBA RÁPIDA DEL SERVO (sin vuelo):
+      $CLI compile -u --fqbn esp32:esp32:esp32:UploadSpeed=460800 \
+        --build-property "compiler.cpp.extra_flags=-DPRUEBA_SERVO=1" \
+        -p /dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0 \
+        firmware/cansat_secundaria_tx
+   Abre el Monitor Serie (115200) y escribe:  l = liberar, b = bloquear,
+   c = 5 ciclos, o un número 500-2500 para mover a esos µs (calibrar).
+   PRUEBA DE 100 m: igual pero con -DSIMULAR=1; el servo se libera solo
+   unos 70 s después de encender (cuando la altura simulada cruza 100 m).
+   ANTES DE VOLAR: vuelve a cargar SIN --build-property (pantalla "REAL").
+
+  El servo se pone en BLOQUEADO en cuanto se enciende el CanSat.
+  ALT_SEPARACION_M = 100.0 controla la altura (en el mismo archivo).
+  El dashboard dibuja su línea de referencia a 100 m (en base_terrestre/.env,
+  CANSAT_ALTITUD_SEPARACION_M=100). Se aplica al reiniciar el dashboard.
+
+  Pantalla:  "Servo: BLOQUEADO"  o  "Servo: LIBRE 99m" (altura de separación).
+
+
+-------------------------------------------------------------------------------
+8b. MEMORIA INTERNA DEL CANSAT (respaldo de datos)
+-------------------------------------------------------------------------------
+  Cada paquete también se guarda en la flash del ESP32 (1.4 MB, sin microSD).
+  Un archivo por encendido: vuelo_001.csv, vuelo_002.csv, ... (~55 KB por
+  cada 10 min). Incluye eventos: presión del suelo, SEPARACION, ATERRIZADO,
+  FIN. Si se llena, borra solo los vuelos más viejos. Pantalla: "MEM:OK".
+  OJO: cada vez que enciendes el CanSat se crea un archivo nuevo.
+
+  Descargar todos los vuelos a la laptop (CanSat por USB, sin miniterm):
+      base_terrestre/.venv/bin/python herramientas/descargar_memoria.py
+  (si hay dos placas conectadas, pon el puerto del CanSat al final).
+  Se guardan en base_terrestre/datos/memoria_cansat/. No borra el CanSat.
+  Comandos a mano en miniterm: lista | leer N | borrar todo
+  Antes del lanzamiento: descarga lo de las pruebas y luego "borrar todo".
+
+  Si la carga por USB falla con "No more data to read", usa
+  UploadSpeed=115200 en lugar de 460800.
+
+
+-------------------------------------------------------------------------------
+9. FALLAS PENDIENTES Y CÓMO ARREGLARLAS ANTES DEL DESPLIEGUE
+-------------------------------------------------------------------------------
+
+  FALLA A (CRÍTICA) - La radio interna de la Heltec no responde
+  -------------------------------------------------------------
+  >>> 24-nov: SOLUCIÓN SIN COMPONENTES NUEVOS: ESP-NOW. Los dos programas
+      mandan/reciben cada paquete TAMBIÉN por el WiFi de las placas (ESP-NOW,
+      modo largo alcance, canal 1), que no usa la radio LoRa dañada.
+      Probado: el dashboard recibe ~2 paquetes/s con RSSI -30 dBm en la mesa.
+      Pantallas: "LoRa:FALLA ENOW:OK". El latido dice "(LoRa N, WiFi M)".
+      LIMITACIÓN: el WiFi alcanza mucho menos que LoRa (cientos de metros con
+      vista directa, no kilómetros). HAZ UNA PRUEBA DE ALCANCE antes de volar.
+  Qué se observa: la pantalla dice "FALLA / LoRa: FALLA". Por USB imprime
+    "version 0x00". El CanSat no transmite nada.
+  Diagnóstico: al escribir y leer 200 valores en la radio, solo 1 salió bien.
+    Las lecturas salen 0x00 o basura, y solo de vez en cuando correctas
+    (0x12). El pin de reset de la radio estaba en 0 V. Todo apunta a que el
+    chip de radio NO recibe bien su alimentación de 3.3 V: daño en la placa
+    (estática, corto o soldadura). Además esta placa tenía voltaje en el
+    GPIO12 sin nada conectado (se arregló grabando el eFuse de la memoria a
+    3.3 V).
+  Esto NO se arregla con programación. Opciones:
+    1) RECOMENDADO: reemplazar la Heltec por otra WiFi LoRa 32 V2 de 915 MHz
+       (o TTGO LoRa32 915 MHz). El programa la detecta sola, sin cambios.
+    2) Usar otro RFM95 externo conectado a la Heltec (o a un ESP32 nuevo):
+         RFM95  ->  ESP32
+         3.3V   ->  3V3        GND  -> GND
+         SCK    ->  GPIO17     MISO -> GPIO13     MOSI -> GPIO23
+         NSS    ->  GPIO32     DIO0 -> GPIO34     RESET -> sin conectar
+       (Hay que agregar esa combinación de pines en el programa: pídelo.)
+       Con ESTA Heltec no se recomienda para el vuelo: ya tuvo dos fallas.
+
+  FALLA B (ALTA) - El RFM95 del Uno falla a ratos al arrancar
+  -----------------------------------------------------------
+  >>> 24-nov: SE RESUELVE cambiando el receptor por un ESP32 + LoRa (todo a
+      3.3 V, radio integrada). Lo de abajo queda solo como referencia si se
+      vuelve a usar el Uno. Prueba con el ESP32: presiona RST 5 veces; las 5
+      la pantalla debe decir "LoRa: OK 915MHz".
+  Qué se observa: el Uno imprime "# ERROR: LoRa no responde".
+    El log del 24-nov a las 16:45:31 lo registra después de reconectar el
+    Uno. En esta revisión el log no muestra ningún arranque correcto
+    posterior.
+  Causas probables:
+    - Cables flojos en la protoboard (3.3V, GND, MISO=D12, NSS=D10).
+    - El Uno trabaja a 5 V y el RFM95 a 3.3 V: D9, D10, D11 y D13 le mandan
+      5 V. Eso lo vuelve inestable y puede dañarlo.
+    - El pin 3.3V de los Uno compatibles (CH340) da poca corriente.
+  Cómo arreglarlo:
+    1) Carga el programa NUEVO del receptor (sección 6): reintenta solo
+       cada 3 s y ya no hay que reiniciar el Uno.
+    2) Pon un CONVERTIDOR DE NIVEL LÓGICO 5V<->3.3V en NSS, MOSI, SCK y
+       RESET. (MISO y DIO0 pueden ir directo.)
+    3) Suelda o asegura los cables (nada de jumpers sueltos en el campo).
+    4) Mejor aún: usar como receptor otra placa ESP32 + LoRa de 915 MHz
+       (todo a 3.3 V). El programa del receptor ya funciona en ESP32.
+    Prueba: presiona RESET en el Uno 5 veces seguidas. Las 5 veces debe salir
+    "Estacion terrena lista".
+
+  FALLA C (MEDIA) - Nunca se ha probado el enlace de radio de punta a punta
+  -------------------------------------------------------------------------
+  Cuando A y B estén resueltas:
+    1) CanSat y Uno en la misma mesa: el dashboard debe decir "EN VIVO",
+       con RSSI de unos -30 a -60 dBm.
+    2) PRUEBA DE ALCANCE: aleja el CanSat a 500 m o más, con línea de vista,
+       y revisa el RSSI y la pérdida de paquetes. Por debajo de unos
+       -115 dBm se empiezan a perder paquetes.
+    3) Vuelo simulado completo (SIMULAR=1) con el dashboard abierto: deben
+       verse las 4 fases y la marca de separación en la gráfica.
+
+  FALLA D (MEDIA) - Servo sin probar con hardware real
+  ----------------------------------------------------
+  Conéctalo como en la sección 8, calibra las posiciones y haz al menos 5
+  separaciones con SIMULAR=1. Revisa que el ESP32 no se reinicie cuando el
+  servo se mueve (si se reinicia, falta el capacitor o una fuente aparte).
+
+  FALLA E (BAJA) - Reinicio a mitad del vuelo
+  -------------------------------------------
+  Si el ESP32 se reinicia en el aire (batería, golpe, servo), tomará esa
+  altura como 0 m: las alturas serán incorrectas y la separación a 100 m no
+  ocurrirá a tiempo (solo el respaldo al aterrizar). Mejora sugerida: guardar
+  la presión del suelo en la memoria del ESP32 para que sobreviva a un
+  reinicio (pídelo si lo quieres).
+
+  NOTA - eFuse de la Heltec
+  -------------------------
+  A esta Heltec se le grabó (de forma permanente) el voltaje de su memoria a
+  3.3 V, porque el GPIO12 tenía voltaje sin nada conectado y no arrancaba.
+  Es seguro. Aun así, no conectes nada al GPIO12.
+
+
+-------------------------------------------------------------------------------
+10. LISTA DE VERIFICACIÓN EL DÍA DEL LANZAMIENTO
+-------------------------------------------------------------------------------
+
+  [ ] El programa del CanSat está en modo REAL (la pantalla dice "REAL").
+  [ ] Antenas puestas en las DOS placas ANTES de encenderlas.
+  [ ] Batería del CanSat cargada. El servo tiene su alimentación de 5 V.
+  [ ] Servo en BLOQUEADO y la carga secundaria bien sujeta.
+  [ ] El CanSat se enciende EN EL SUELO del sitio de lanzamiento.
+  [ ] La pantalla dice "OK", "LoRa: OK 915MHz", "BMP : OK", "Alt" cerca de 0.
+  [ ] El LED blanco parpadea 2 veces por segundo.
+  [ ] El receptor dice "Estacion terrena lista" (paso 2), su pantalla dice
+      "BASE" y "LoRa: OK 915MHz", y luego se cierra miniterm.
+  [ ] Solo el receptor está conectado por USB a la laptop.
+  [ ] Dashboard arrancado (uvicorn app.main:app) y en "EN VIVO".
+  [ ] "paquetes_validos" sube en /api/estado.
+  [ ] Laptop cargada / conectada; no reiniciar el dashboard durante el vuelo.
+  [ ] Al terminar: descargar el CSV del vuelo y copiar la carpeta
+      base_terrestre/datos/ como respaldo.
+
+
+-------------------------------------------------------------------------------
+11. REVISIÓN DE LOS LOGS (24-nov-2026)
+-------------------------------------------------------------------------------
+
+  base_terrestre/datos/base_terrestre.log y datos/cansat.db:
+
+  Vuelo  Fecha              Fuente      Paquetes  Comentario
+  -----  -----------------  ----------  --------  ---------------------------
+    1    23-nov 15:15       serial          0     No había nada en /dev/ttyUSB0.
+    2    23-nov 15:17       simulador     218     Prueba del simulador. Las 3
+                                                  líneas descartadas eran ruido
+                                                  inventado a propósito.
+    3    23-nov 15:22       simulador     217     Prueba del simulador: OK.
+    4    24-nov 16:39       serial (Uno)    0     Uno conectado; su radio
+                                                  arrancó, pero el CanSat no
+                                                  transmitía (falla A).
+    5    24-nov 16:43       serial (Uno)    0     16:45:05 el Uno se desconectó;
+                                                  el dashboard se reconectó solo
+                                                  (eso funciona bien). 16:45:31 el
+                                                  Uno reportó "LoRa no responde"
+                                                  (falla B).
+
+  Conclusiones:
+   - El dashboard funciona: abre el puerto, se reconecta solo si se desconecta
+     el USB, guarda el respaldo crudo y descarta las líneas inválidas sin
+     detenerse.
+   - Las líneas que empiezan con "#" (mensajes del receptor) aparecían como
+     "Línea descartada" en el log. Desde la versión ESP32 del 24-nov ya no:
+     se registran como "Receptor: ..." y se muestran en el dashboard.
+   - TODAVÍA NO HAY NINGÚN PAQUETE REAL recibido por radio.
+
+
+-------------------------------------------------------------------------------
+12. QUÉ FALTA MEJORAR EN ESTE INSTRUCTIVO Y EN EL SISTEMA
+-------------------------------------------------------------------------------
+
+  Completa este instructivo cuando tengas los datos:
+   [ ] Qué placa reemplaza a la Heltec dañada y sus pines.
+   [ ] Una foto o diagrama del cableado final (CanSat y receptor).
+   [ ] Los valores calibrados del servo (SERVO_BLOQUEADO_US / LIBERADO_US).
+   [ ] El resultado de la prueba de alcance (distancia y RSSI medidos).
+   [ ] La batería que se usará, su autonomía medida y cómo se alimenta el servo.
+   [ ] La altura de lanzamiento esperada y la velocidad de descenso (paracaídas).
+   [ ] Quién opera la laptop el día del lanzamiento y qué hace si falla algo.
+
+  Mejoras recomendadas del sistema:
+   [ ] Reemplazar la Heltec (falla A). IMPRESCINDIBLE para volar.
+   [x] Receptor Heltec V3 (falla B): programa cargado y funcionando.
+   [ ] Si la Heltec V2 dañada del CanSat se reemplaza por una V3, el programa
+       del CanSat necesita la versión SX1262 (RadioLib), como el receptor.
+   [ ] Guardar la presión del suelo para sobrevivir a reinicios (falla E).
+   [ ] Guardar también los datos en una microSD dentro del CanSat, por si se
+       pierde la señal de radio.
+   [ ] Agregar GPS para encontrar el CanSat después del aterrizaje (con la
+       radio apagada a los 10 s, la base ya no recibirá su posición).
+   [ ] Revisar con los organizadores si la frecuencia de 915 MHz y la potencia
+       de 17 dBm están permitidas en el lugar del lanzamiento.
+
+===============================================================================

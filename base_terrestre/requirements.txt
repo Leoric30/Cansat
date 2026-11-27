@@ -1,0 +1,7 @@
+# Probado con Python 3.11+ (desarrollado en 3.14)
+fastapi==0.165.0
+uvicorn[standard]==0.54.0
+pyserial==3.5
+pydantic-settings==2.16.3
+pytest==9.2.0
+httpx==0.28.1
